@@ -1,0 +1,230 @@
+name: Import Talos image
+
+on:
+  workflow_dispatch:
+    inputs:
+      talos_version:
+        description: Talos release to import
+        required: true
+        default: v1.14.7
+        type: string
+
+permissions: {}
+
+env:
+  ARCH: amd64
+
+concurrency:
+  group: talos-image-import-${{ inputs.talos_version }}
+  cancel-in-progress: false
+
+jobs:
+  import:
+    name: Import Talos image
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TALOS_VERSION: ${{ inputs.talos_version }}
+      YC_FOLDER_ID: ${{ vars.YC_FOLDER_ID }}
+      YC_IMAGE_BUCKET: ${{ vars.YC_IMAGE_BUCKET }}
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Submit schematic to Image Factory
+        id: resolve
+        shell: bash
+        run: |
+          set -euo pipefail
+          schematic_id=$(
+            curl --fail --silent --show-error --retry 3 --max-time 60 \
+              --header 'Content-Type: application/yaml' --data-binary @schematic.yaml \
+              https://factory.talos.dev/schematics |
+              jq -er '.id | strings | select(test("^[0-9a-f]{64}$"))'
+          )
+          printf 'schematic_id=%s\n' "$schematic_id" >> "$GITHUB_OUTPUT"
+
+      - name: Download and install Yandex Cloud CLI
+        shell: bash
+        env:
+          YC_VERSION: '1.41.0'
+        run: |
+          set -euo pipefail
+
+          case "$RUNNER_ARCH" in
+            X64) yc_arch=amd64 ;;
+            ARM64) yc_arch=arm64 ;;
+            *)
+              printf 'Unsupported runner architecture for yc (%s)\n' "$RUNNER_ARCH" >&2
+              exit 1
+              ;;
+          esac
+
+          cli_dir="$RUNNER_TEMP/yc-bin"
+          mkdir -p "$cli_dir"
+          cli="$cli_dir/yc"
+          curl --fail --silent --show-error --location --proto-redir '=https' \
+            --retry 3 --max-time 120 --output "$cli" \
+            "https://storage.yandexcloud.net/yandexcloud-yc/release/$YC_VERSION/linux/$yc_arch/yc"
+          chmod +x "$cli"
+          installed_version=$("$cli" version)
+          printf '%s\n' "$installed_version"
+          if [[ "$installed_version" != "Yandex Cloud CLI $YC_VERSION linux/$yc_arch" ]]; then
+            printf 'Expected Yandex Cloud CLI %s for linux/%s\n' "$YC_VERSION" "$yc_arch" >&2
+            exit 1
+          fi
+
+          printf '%s\n' "$cli_dir" >> "$GITHUB_PATH"
+
+      - name: Authenticate to Yandex Cloud
+        shell: bash
+        env:
+          YC_SERVICE_ACCOUNT_ID: ${{ vars.YC_SERVICE_ACCOUNT_ID }}
+        run: |
+          set -euo pipefail
+
+          : "${YC_SERVICE_ACCOUNT_ID:?Set the YC_SERVICE_ACCOUNT_ID repository variable}"
+          : "${ACTIONS_ID_TOKEN_REQUEST_URL:?Grant id-token write permission to the job}"
+          jwt=$(
+            curl --fail --silent --show-error --max-time 30 \
+              --header "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+              "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+              jq -er '.value | strings | select(length > 0)'
+          )
+          printf '::add-mask::%s\n' "$jwt"
+
+          iam_token=$(
+            curl --fail --silent --show-error --max-time 30 \
+              --data-urlencode 'grant_type=urn:ietf:params:oauth:grant-type:token-exchange' \
+              --data-urlencode 'requested_token_type=urn:ietf:params:oauth:token-type:access_token' \
+              --data-urlencode "audience=$YC_SERVICE_ACCOUNT_ID" \
+              --data-urlencode "subject_token=$jwt" \
+              --data-urlencode 'subject_token_type=urn:ietf:params:oauth:token-type:id_token' \
+              https://auth.yandex.cloud/oauth/token |
+              jq -er '.access_token | strings | select(length > 0)'
+          )
+          printf '::add-mask::%s\n' "$iam_token"
+          printf 'YC_IAM_TOKEN=%s\n' "$iam_token" >> "$GITHUB_ENV"
+
+      - name: Check for staged QCOW2 in Object Storage
+        id: staged
+        shell: bash
+        env:
+          SCHEMATIC_ID: ${{ steps.resolve.outputs.schematic_id }}
+        run: |
+          set -euo pipefail
+          : "${YC_IMAGE_BUCKET:?Set YC_IMAGE_BUCKET to the private staging bucket}"
+
+          if [[ ! $TALOS_VERSION =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            printf 'Expected a Talos release such as v1.14.7, got %s\n' "$TALOS_VERSION" >&2
+            exit 1
+          fi
+
+          image_path="$SCHEMATIC_ID/$TALOS_VERSION/metal-$ARCH.qcow2"
+          object_key="talos/$image_path"
+          object_uri="s3://$YC_IMAGE_BUCKET/$object_key"
+          # The exact key sorts before any longer key with the same prefix.
+          exists=$(
+            yc storage s3api list-objects --bucket "$YC_IMAGE_BUCKET" \
+              --prefix "$object_key" --max-keys 1 --format json |
+              jq -er --arg key "$object_key" 'any(.contents[]?; .key == $key) | tostring'
+          )
+          printf 'Staged QCOW2 exists at %s: %s\n' "$object_uri" "$exists"
+          printf 'image_path=%s\nobject_uri=%s\nexists=%s\n' \
+            "$image_path" "$object_uri" "$exists" >> "$GITHUB_OUTPUT"
+
+      - name: Download Talos QCOW2
+        id: download
+        if: steps.staged.outputs.exists == 'false'
+        shell: bash
+        env:
+          IMAGE_PATH: ${{ steps.staged.outputs.image_path }}
+        run: |
+          set -euo pipefail
+          qcow="$RUNNER_TEMP/talos.qcow2"
+          curl --fail --silent --show-error --location --proto-redir '=https' \
+            --retry 3 --max-time 600 --output "$qcow" \
+            "https://factory.talos.dev/image/$IMAGE_PATH"
+          printf 'qcow_path=%s\n' "$qcow" >> "$GITHUB_OUTPUT"
+
+      - name: Upload QCOW2 to Object Storage
+        if: steps.staged.outputs.exists == 'false'
+        shell: bash
+        env:
+          OBJECT_URI: ${{ steps.staged.outputs.object_uri }}
+          QCOW_PATH: ${{ steps.download.outputs.qcow_path }}
+        run: |
+          set -euo pipefail
+          yc storage s3 cp "$QCOW_PATH" "$OBJECT_URI" --only-show-errors
+
+      - name: Check for an existing Compute Cloud image
+        id: lookup
+        shell: bash
+        env:
+          SCHEMATIC_ID: ${{ steps.resolve.outputs.schematic_id }}
+        run: |
+          set -euo pipefail
+
+          : "${YC_FOLDER_ID:?Set YC_FOLDER_ID to the target Compute Cloud folder}"
+          version=$TALOS_VERSION
+          schematic_id=$SCHEMATIC_ID
+          image_name="talos-${version//./-}-$ARCH-factory-${schematic_id:0:12}"
+
+          if (( ${#image_name} > 63 )); then
+            printf 'Generated Compute Cloud image name is too long\n' >&2
+            exit 1
+          fi
+
+          description="Talos $version metal-$ARCH from Image Factory. Schematic $schematic_id"
+
+          existing_image_id=$(
+            yc compute image list --folder-id "$YC_FOLDER_ID" --format json |
+              jq -er --arg name "$image_name" '
+                first(.[] | select(.name == $name)) // null |
+                if . == null then "" else .id | strings | select(length > 0) end'
+          )
+          printf 'image_name=%s\ndescription=%s\nexisting_image_id=%s\n' \
+            "$image_name" "$description" "$existing_image_id" >> "$GITHUB_OUTPUT"
+
+      - name: Import image into Compute Cloud
+        id: image
+        if: steps.lookup.outputs.existing_image_id == ''
+        shell: bash
+        env:
+          IMAGE_NAME: ${{ steps.lookup.outputs.image_name }}
+          IMAGE_DESCRIPTION: ${{ steps.lookup.outputs.description }}
+          OBJECT_URI: ${{ steps.staged.outputs.object_uri }}
+        run: |
+          set -euo pipefail
+          source_url=$(yc storage s3 presign "$OBJECT_URI" --expires-in 3600)
+          printf '::add-mask::%s\n' "$source_url"
+
+          image=$(yc compute image create --folder-id "$YC_FOLDER_ID" \
+            --name "$IMAGE_NAME" --description "$IMAGE_DESCRIPTION" --os-type linux \
+            --hardware-generation-id generation2 --source-uri "$source_url" --format json)
+
+          image_id=$(jq -er 'select(.status == "READY" and
+            (.hardware_generation.generation2_features | type == "object")) | .id' <<< "$image") || {
+              printf 'Image %s is not ready as Gen 2 (status %s)\n' \
+                "$IMAGE_NAME" "$(jq -r '.status' <<< "$image")" >&2
+              exit 1
+            }
+
+          printf 'Image %s (%s) is READY as Gen 2.\n' "$IMAGE_NAME" "$image_id"
+          printf 'image_id=%s\n' "$image_id" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize image
+        shell: bash
+        env:
+          IMAGE_ID: ${{ steps.image.outputs.image_id || steps.lookup.outputs.existing_image_id }}
+          IMAGE_NAME: ${{ steps.lookup.outputs.image_name }}
+          SCHEMATIC_ID: ${{ steps.resolve.outputs.schematic_id }}
+          RESULT: ${{ steps.lookup.outputs.existing_image_id && 'Import skipped. Image already exists.' || 'Imported as Gen 2.' }}
+        run: |
+          printf '### Talos image\n\n%s\n\n- Image: `%s`\n- ID: `%s`\n- Schematic: `%s`\n' \
+            "$RESULT" "$IMAGE_NAME" "$IMAGE_ID" "$SCHEMATIC_ID" >> "$GITHUB_STEP_SUMMARY"
